@@ -266,6 +266,15 @@ internal static class WorkerLeaseEndpoints
 
             var capabilities = worker.ToCapabilities();
             var encoderMode = (await settings.GetQueueSettingsAsync(cancellationToken)).EncoderMode;
+            // The encoder catalogue drops VideoToolbox below protocol 15, so such a Mac would move to
+            // software without a word. Say it on the worker's card, once, until it updates.
+            if (capabilities.ProtocolVersion < WorkerProtocol.KeyframeIntervalVersion
+                && capabilities.VideoEncoders.Any(encoder => encoder.EndsWith("_videotoolbox", StringComparison.Ordinal))
+                && worker.LastProblem != WorkerProblems.OlderVideoToolbox)
+            {
+                WorkerProblems.Record(worker, WorkerProblems.OlderVideoToolbox, now);
+                await db.SaveChangesAsync(cancellationToken);
+            }
             // Super-resolution work never leaves this server; one read per claim poll is enough
             // to keep it that way for every candidate below.
             var superResolutionEngineEnabled =
@@ -288,6 +297,7 @@ internal static class WorkerLeaseEndpoints
                 .Select(job => job.Id).ToList();
             var skipped = 0;
             string? lastReason = null;
+            var keyframeRefusalRecorded = false;
             foreach (var batch in ordered.Chunk(25))
             {
                 var shortlist = batch.ToList();
@@ -347,6 +357,24 @@ internal static class WorkerLeaseEndpoints
                     {
                         skipped++;
                         lastReason = LibraryPathSafety.Refusal;
+                        continue;
+                    }
+
+                    // An older sidecar refuses -g, so a library with a keyframe interval is out of its
+                    // reach. Said here, before preparation probes every such job on every poll.
+                    if (job.MediaFile.MediaKind == MediaKind.Video
+                        && job.MediaFile.Library?.KeyframeIntervalSeconds is not null
+                        && capabilities.ProtocolVersion < WorkerProtocol.KeyframeIntervalVersion)
+                    {
+                        skipped++;
+                        lastReason = "This library's keyframe interval requires an updated sidecar (protocol 15).";
+                        // Recorded once per poll, not once per job, so a long queue costs one write.
+                        if (!keyframeRefusalRecorded)
+                        {
+                            WorkerProblems.Record(worker, lastReason, now);
+                            await db.SaveChangesAsync(cancellationToken);
+                            keyframeRefusalRecorded = true;
+                        }
                         continue;
                     }
 
@@ -429,7 +457,11 @@ internal static class WorkerLeaseEndpoints
                     if (worker.ProtocolVersion < requiredProtocol)
                     {
                         skipped++;
-                        lastReason = requiredProtocol == WorkerProtocol.SoundtrackTimingVersion
+                        lastReason = requiredProtocol == WorkerProtocol.AmfConstantQualityVersion
+                            ? "AMD AMF encoding requires an updated sidecar (protocol 16)."
+                            : requiredProtocol == WorkerProtocol.KeyframeIntervalVersion
+                            ? "This library's keyframe interval requires an updated sidecar (protocol 15)."
+                            : requiredProtocol == WorkerProtocol.SoundtrackTimingVersion
                             ? "Soundtrack quality requires an updated sidecar with exact duration and decoder pre-roll preparation (protocol 14)."
                             : requiredProtocol == WorkerProtocol.TrackBitrateVersion
                             ? "Per-soundtrack bitrates require an updated sidecar (protocol 12)."
@@ -1456,7 +1488,8 @@ internal static class WorkerLeaseEndpoints
                 || SuperResolutionRouting.Applies(superResolutionEngineEnabled, library.SuperResolutionEnabled,
                     media.MediaKind, replaceBound: job.Type == JobType.Normal)
                 || VideoFieldOrder.Deinterlaces(library.DeinterlaceVideo, media.FieldOrder)
-                || NoiseReductionFilter.KeepsOnServer(library.NoiseReduction, media.MediaKind)))
+                || NoiseReductionFilter.KeepsOnServer(library.NoiseReduction, media.MediaKind)
+                || AudioTarget.KeepsOnServer(library.AudioTargetCodec, media.MediaKind)))
         {
             return false;
         }
@@ -1483,6 +1516,7 @@ internal static class WorkerLeaseEndpoints
                 targetCodec,
                 encoderMode,
                 capabilities.VideoEncoders,
+                capabilities.ProtocolVersion,
                 avoidIntelQsv: job.AvoidIntelQsv).Succeeded;
     }
 

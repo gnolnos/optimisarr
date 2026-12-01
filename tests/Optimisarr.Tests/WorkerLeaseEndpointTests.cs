@@ -10,6 +10,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Optimisarr.Api.Queue;
 using Optimisarr.Core.Domain;
+using Optimisarr.Core.Library;
 using Optimisarr.Core.Queue;
 using Optimisarr.Data;
 
@@ -159,6 +160,51 @@ public sealed class WorkerLeaseEndpointTests : IAsyncLifetime
         Assert.Equal(JobStatus.Failed, job.Status);
         Assert.StartsWith("Not encoded.", job.ErrorMessage);
         Assert.Equal(0, await checkDb.JobLeases.CountAsync(l => l.JobId == id));
+    }
+
+    [Fact]
+    public async Task A_file_a_media_manager_replaced_before_a_worker_claims_it_is_skipped_not_offered()
+    {
+        await EnableRemoteWorkers();
+        var worker = await PairCapableWorker("Replaced source");
+        var id = await QueueAJob(placement: WorkPlacement.WorkerOnly);
+        var source = await SourcePathOf(id);
+        File.Delete(source);
+        await File.WriteAllBytesAsync(Path.Combine(Path.GetDirectoryName(source)!, "film 1080p.mkv"), SourceBytes);
+
+        using var claim = await worker.PostAsJsonAsync("/api/workers/claim", new { });
+
+        Assert.Equal(HttpStatusCode.NoContent, claim.StatusCode);
+        using var scope = _api.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OptimisarrDbContext>();
+        var job = await db.Jobs.AsNoTracking().SingleAsync(j => j.Id == id);
+        Assert.Equal(JobStatus.Cancelled, job.Status);
+        Assert.Equal($"Skipped before encoding: {MissingSource.SkipReason}", job.ErrorMessage);
+        Assert.Equal(0, await db.JobLeases.CountAsync(l => l.JobId == id));
+    }
+
+    [Fact]
+    public async Task A_worker_job_whose_library_folder_has_gone_is_not_offered_and_is_not_skipped()
+    {
+        await EnableRemoteWorkers();
+        var worker = await PairCapableWorker("Missing library");
+        var id = await QueueAJob(placement: WorkPlacement.WorkerOnly);
+        Directory.Delete(Path.GetDirectoryName(await SourcePathOf(id))!, recursive: true);
+
+        using var claim = await worker.PostAsJsonAsync("/api/workers/claim", new { });
+
+        Assert.Equal(HttpStatusCode.NoContent, claim.StatusCode);
+        using var scope = _api.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OptimisarrDbContext>();
+        Assert.Equal(JobStatus.Queued, (await db.Jobs.AsNoTracking().SingleAsync(j => j.Id == id)).Status);
+        Assert.Equal(0, await db.JobLeases.CountAsync(l => l.JobId == id));
+    }
+
+    private async Task<string> SourcePathOf(int jobId)
+    {
+        using var scope = _api.Services.CreateScope();
+        return await scope.ServiceProvider.GetRequiredService<OptimisarrDbContext>().Jobs
+            .Where(job => job.Id == jobId).Select(job => job.MediaFile!.Path).SingleAsync();
     }
 
     [Theory]
@@ -619,8 +665,10 @@ public sealed class WorkerLeaseEndpointTests : IAsyncLifetime
         return job.Id;
     }
 
+    // An M4A's tags are written into it on this server after the encode (#593), so AAC music is never offered.
     [Theory]
-    [InlineData("aac", "aac", "m4a", 6, WorkPlacement.WorkerOnly, true)]
+    [InlineData("aac", "aac", "m4a", 6, WorkPlacement.WorkerOnly, false)]
+    [InlineData("aac", "aac", "m4a", 6, WorkPlacement.Anywhere, false)]
     [InlineData("aac", "aac", "m4a", 5, WorkPlacement.WorkerOnly, false)]
     [InlineData("aac", "libopus", "m4a", 6, WorkPlacement.WorkerOnly, false)]
     [InlineData("aac", "aac", "m4a", 6, WorkPlacement.LocalOnly, false)]
@@ -983,6 +1031,118 @@ public sealed class WorkerLeaseEndpointTests : IAsyncLifetime
         var workerId = await WorkerIdNamed("Previous soundtrack verifier");
         var savedWorker = await check.ServiceProvider.GetRequiredService<OptimisarrDbContext>().Workers.SingleAsync(w => w.Id == workerId);
         Assert.Contains("protocol 14", savedWorker.LastProblem);
+    }
+
+    [Fact]
+    public async Task A_protocol_14_worker_is_not_offered_a_keyframe_interval_and_the_job_waits()
+    {
+        await EnableRemoteWorkers();
+        var worker = await PairWorker("Previous GOP", 1, ["libx265"], [], protocolMaximum: 14);
+        var jobId = await QueueAJob(placement: WorkPlacement.WorkerOnly);
+        await SetKeyframeInterval(jobId, 10);
+
+        using var claim = await worker.PostAsJsonAsync("/api/workers/claim", new { });
+
+        Assert.Equal(HttpStatusCode.NoContent, claim.StatusCode);
+        Assert.Equal(JobStatus.Queued, await StatusOf(jobId));
+        using var check = _api.Services.CreateScope();
+        var workerId = await WorkerIdNamed("Previous GOP");
+        var savedWorker = await check.ServiceProvider.GetRequiredService<OptimisarrDbContext>().Workers.SingleAsync(w => w.Id == workerId);
+        Assert.Contains("protocol 15", savedWorker.LastProblem);
+    }
+
+    [Fact]
+    public async Task A_mac_worker_before_protocol_15_is_told_videotoolbox_needs_an_update()
+    {
+        await EnableRemoteWorkers();
+        var worker = await PairWorker("Older Mac", 1, ["libx265", "hevc_videotoolbox"], [],
+            operatingSystem: "macos", protocolMaximum: 14);
+        await QueueAJob(placement: WorkPlacement.WorkerOnly);
+
+        using var claim = await worker.PostAsJsonAsync("/api/workers/claim", new { });
+
+        using var check = _api.Services.CreateScope();
+        var workerId = await WorkerIdNamed("Older Mac");
+        var savedWorker = await check.ServiceProvider.GetRequiredService<OptimisarrDbContext>().Workers.SingleAsync(w => w.Id == workerId);
+        Assert.Equal(Optimisarr.Api.Workers.WorkerProblems.OlderVideoToolbox, savedWorker.LastProblem);
+    }
+
+    [Fact]
+    public async Task A_current_mac_worker_is_not_told_videotoolbox_needs_an_update()
+    {
+        await EnableRemoteWorkers();
+        var worker = await PairWorker("Current Mac", 1, ["libx265", "hevc_videotoolbox"], [], operatingSystem: "macos");
+        await QueueAJob(placement: WorkPlacement.WorkerOnly);
+
+        using var claim = await worker.PostAsJsonAsync("/api/workers/claim", new { });
+
+        using var check = _api.Services.CreateScope();
+        var workerId = await WorkerIdNamed("Current Mac");
+        var savedWorker = await check.ServiceProvider.GetRequiredService<OptimisarrDbContext>().Workers.SingleAsync(w => w.Id == workerId);
+        Assert.NotEqual(Optimisarr.Api.Workers.WorkerProblems.OlderVideoToolbox, savedWorker.LastProblem);
+    }
+
+    [Fact]
+    public async Task A_current_worker_receives_the_keyframe_interval_in_frames_of_the_source_rate()
+    {
+        await EnableRemoteWorkers();
+        var worker = await PairWorker("Current GOP", 1, ["libx265"], []);
+        var jobId = await QueueAJob();
+        await SetKeyframeInterval(jobId, 10);
+
+        using var claim = await worker.PostAsJsonAsync("/api/workers/claim", new { });
+
+        Assert.Equal(HttpStatusCode.OK, claim.StatusCode);
+        var arguments = (await claim.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("arguments")
+            .EnumerateArray().Select(a => a.GetString()!).ToList();
+        // The fixture probe reports 24000/1001, so ten seconds is 240 frames.
+        Assert.Equal("240", arguments[arguments.IndexOf("-g") + 1]);
+    }
+
+    [Fact]
+    public async Task A_protocol_15_amd_worker_is_given_its_cpu_encoder_instead_of_amf()
+    {
+        await EnableRemoteWorkers();
+        var worker = await PairWorker("Previous AMD", 1, ["libx265", "hevc_amf"], [], protocolMaximum: 15);
+        await QueueAJob();
+
+        using var claim = await worker.PostAsJsonAsync("/api/workers/claim", new { });
+
+        Assert.Equal(HttpStatusCode.OK, claim.StatusCode);
+        var arguments = (await claim.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("arguments")
+            .EnumerateArray().Select(a => a.GetString()!).ToList();
+        Assert.Equal("libx265", arguments[arguments.IndexOf("-c:v:0") + 1]);
+        Assert.DoesNotContain("-qp_i", arguments);
+    }
+
+    [Fact]
+    public async Task A_current_amd_worker_receives_an_amf_constant_quality_command_with_the_keyframe_interval()
+    {
+        await EnableRemoteWorkers();
+        var worker = await PairWorker("Current AMD", 1, ["libx265", "hevc_amf"], []);
+        var jobId = await QueueAJob();
+        await SetKeyframeInterval(jobId, 10);
+
+        using var claim = await worker.PostAsJsonAsync("/api/workers/claim", new { });
+
+        Assert.Equal(HttpStatusCode.OK, claim.StatusCode);
+        var arguments = (await claim.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("arguments")
+            .EnumerateArray().Select(a => a.GetString()!).ToList();
+        Assert.Equal("hevc_amf", arguments[arguments.IndexOf("-c:v:0") + 1]);
+        Assert.Equal("cqp", arguments[arguments.IndexOf("-rc") + 1]);
+        Assert.Contains("-qp_i", arguments);
+        Assert.Equal("240", arguments[arguments.IndexOf("-g") + 1]);
+        Assert.DoesNotContain("-hwaccel", arguments);
+    }
+
+    private async Task SetKeyframeInterval(int jobId, int seconds)
+    {
+        using var scope = _api.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<OptimisarrDbContext>();
+        var libraryId = await db.Jobs.Where(j => j.Id == jobId).Select(j => j.LibraryId).SingleAsync();
+        var library = await db.Libraries.SingleAsync(l => l.Id == libraryId);
+        library.KeyframeIntervalSeconds = seconds;
+        await db.SaveChangesAsync();
     }
 
     [Fact]
@@ -2136,6 +2296,24 @@ public sealed class WorkerLeaseEndpointTests : IAsyncLifetime
         Assert.Null(job.ErrorMessage);
         Assert.Equal(0, job.MediaFile!.FailureCount);
         Assert.Equal(LeaseState.Held, (await db.JobLeases.SingleAsync(l => l.Id == nextLease)).State);
+    }
+
+    [Fact]
+    public async Task A_search_whose_file_a_media_manager_replaced_is_refused_not_an_error()
+    {
+        var (worker, jobId, leaseId, quality, windows) = await ClaimASizeGatedSearch("Replaced mid-search", 97);
+        var source = await SourcePathOf(jobId);
+        File.Delete(source);
+        await File.WriteAllBytesAsync(Path.Combine(Path.GetDirectoryName(source)!, "film 1080p.mkv"), SourceBytes);
+
+        using var report = await worker.PostAsJsonAsync($"/api/workers/leases/{leaseId}/quality-probe", new
+        {
+            quality,
+            encodedBytes = 30_000_000L,
+            logs = Enumerable.Repeat(LibvmafLog, windows).ToArray()
+        });
+
+        Assert.Equal(HttpStatusCode.Conflict, report.StatusCode);
     }
 
     [Fact]

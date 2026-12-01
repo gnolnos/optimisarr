@@ -1,5 +1,7 @@
+using System.Data.Common;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Optimisarr.Api.Library;
 using Optimisarr.Core.Domain;
 using Optimisarr.Core.Library;
@@ -170,17 +172,99 @@ public sealed class LibraryInventoryServiceTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_empty_or_missing_library_mount_keeps_inventory_and_jobs(bool removeMountPoint)
+    {
+        var source = WriteMediaFile("movie.mkv");
+        var library = await CreateLibraryAsync();
+        await ScanAsync(library);
+        await using (var db = new OptimisarrDbContext(_options))
+        {
+            var file = await db.MediaFiles.SingleAsync();
+            db.Jobs.AddRange(new Job { MediaFileId = file.Id, Status = JobStatus.Queued },
+                new Job { MediaFileId = file.Id, Status = JobStatus.Failed });
+            await db.SaveChangesAsync();
+        }
+
+        File.Delete(source);
+        if (removeMountPoint) Directory.Delete(_root);
+
+        var summary = await ScanAsync(library);
+
+        Assert.Equal(0, summary.Removed);
+        Assert.Equal([_root], summary.UnavailableFolders);
+        await using var read = new OptimisarrDbContext(_options);
+        Assert.Single(await read.MediaFiles.ToListAsync());
+        Assert.Equal(2, await read.Jobs.CountAsync());
+    }
+
+    [Fact]
+    public async Task A_scan_keeps_missing_files_under_an_empty_subfolder_and_prunes_other_vanished_files()
+    {
+        var unavailable = WriteMediaFile("share/Show/episode.mkv");
+        var vanished = WriteMediaFile("local/old.mkv");
+        WriteMediaFile("local/new.mkv");
+        var library = await CreateLibraryAsync();
+        await ScanAsync(library);
+
+        Directory.Delete(Path.GetDirectoryName(unavailable)!, recursive: true);
+        File.Delete(vanished);
+
+        var summary = await ScanAsync(library);
+
+        Assert.Equal(1, summary.Removed);
+        Assert.Equal([Path.Combine(_root, "share")], summary.UnavailableFolders);
+        await using var read = new OptimisarrDbContext(_options);
+        Assert.Contains(await read.MediaFiles.ToListAsync(), file => file.Path == unavailable);
+        Assert.DoesNotContain(await read.MediaFiles.ToListAsync(), file => file.Path == vanished);
+    }
+
+    [Fact]
+    public async Task A_scan_keeps_missing_rows_if_the_mount_empties_while_looking_up_replacement_history()
+    {
+        var vanished = WriteMediaFile("old.mkv");
+        var surviving = WriteMediaFile("still-there.mkv");
+        var library = await CreateLibraryAsync();
+        await ScanAsync(library);
+        File.Delete(vanished);
+        var options = new DbContextOptionsBuilder<OptimisarrDbContext>(_options)
+            .AddInterceptors(new BeforeReadingReplacementHistory(() => File.Delete(surviving))).Options;
+        await using var db = new OptimisarrDbContext(options);
+        var service = new LibraryInventoryService(db, new LibraryScanner(), new MediaProbeService(), new ImageMarkerService());
+
+        var summary = await service.ScanAsync(library, CancellationToken.None);
+
+        Assert.False(File.Exists(surviving));
+        Assert.Equal(0, summary.Removed);
+        Assert.Equal([_root], summary.UnavailableFolders);
+        Assert.Equal(2, await db.MediaFiles.CountAsync());
+    }
+
+    private sealed class BeforeReadingReplacementHistory(Action onRead) : DbCommandInterceptor
+    {
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(DbCommand command,
+            CommandEventData eventData, InterceptionResult<DbDataReader> result, CancellationToken cancellationToken = default)
+        {
+            if (command.CommandText.Contains("FROM \"Replacements\"", StringComparison.Ordinal))
+                onRead();
+            return ValueTask.FromResult(result);
+        }
+    }
+
     [Fact]
     public async Task Scan_keeps_a_vanished_row_that_has_replacement_history()
     {
         WriteMediaFile("Movie.mkv");
+        WriteMediaFile("Other.mkv");
         var library = await CreateLibraryAsync();
         await ScanAsync(library);
 
         int mediaId;
         await using (var db = new OptimisarrDbContext(_options))
         {
-            var media = await db.MediaFiles.SingleAsync();
+            var media = await db.MediaFiles.SingleAsync(file => file.RelativePath == "Movie.mkv");
             mediaId = media.Id;
             var job = new Job { MediaFileId = mediaId, Status = JobStatus.Completed };
             db.Jobs.Add(job);
@@ -291,10 +375,123 @@ public sealed class LibraryInventoryServiceTests : IDisposable
         Assert.Equal(0, second.Updated);
     }
 
-    private async Task<Library> CreateLibraryAsync()
+    private sealed class FilmProbe : IMediaProbeService
+    {
+        public Task<MediaProbeResult> ProbeAsync(string path, CancellationToken cancellationToken) =>
+            Task.FromResult(MediaProbeService.Parse("""
+                {"streams":[
+                  {"codec_type":"video","codec_name":"hevc","width":3840,"height":2160},
+                  {"codec_type":"audio","codec_name":"truehd","tags":{"language":"eng","NUMBER_OF_BYTES":"4500000000"}},
+                  {"codec_type":"audio","codec_name":"ac3","tags":{"language":"fra"}},
+                  {"codec_type":"subtitle","codec_name":"subrip","tags":{"language":"deu","NUMBER_OF_BYTES-deu":"52000"}}
+                ],"format":{"duration":"7200","format_name":"matroska,webm"}}
+                """, ".mkv"));
+    }
+
+    [Fact]
+    public async Task Probing_records_each_tracks_size_and_a_change_clears_them()
+    {
+        WriteMediaFile("Film.mkv");
+        var library = await CreateLibraryAsync();
+        await ScanAsync(library);
+        await using (var db = new OptimisarrDbContext(_options))
+        {
+            var service = new LibraryInventoryService(db, new LibraryScanner(), new FilmProbe(), new ImageMarkerService());
+            var probed = await service.ProbeAsync((await db.MediaFiles.SingleAsync()).Id, CancellationToken.None);
+
+            Assert.Equal("4500000000, ?", probed!.AudioTrackBytes);
+            Assert.Equal("52000", probed.SubtitleTrackBytes);
+        }
+
+        var fullPath = Path.Combine(_root, "Film.mkv");
+        File.WriteAllText(fullPath, "different content");
+        File.SetLastWriteTimeUtc(fullPath, DateTime.UtcNow.AddMinutes(-30));
+        await ScanAsync(library);
+
+        await using (var db = new OptimisarrDbContext(_options))
+        {
+            var media = await db.MediaFiles.SingleAsync();
+            Assert.Null(media.AudioTrackBytes);
+            Assert.Null(media.SubtitleTrackBytes);
+        }
+    }
+
+    private sealed class AudioProbe(string codec) : IMediaProbeService
+    {
+        public Task<MediaProbeResult> ProbeAsync(string path, CancellationToken cancellationToken) =>
+            Task.FromResult(MediaProbeService.Parse(
+                "{\"streams\":[{\"codec_type\":\"audio\",\"codec_name\":\"" + codec + "\",\"channels\":2,\"sample_rate\":\"44100\",\"duration\":\"16\"}],\"format\":{\"duration\":\"16\",\"format_name\":\"" + codec + "\"}}"));
+    }
+
+    [Fact]
+    public async Task Probing_a_music_file_records_the_tags_a_trim_would_lose_and_a_change_clears_them()
+    {
+        var path = WriteMediaFile("Album/Rated.mp3");
+        await File.WriteAllBytesAsync(path, [.. MusicTagFixtures.Id3v2(4, MusicTagFixtures.Frame("POPM", [.. "x@y\0"u8.ToArray(), 196, 0, 0, 0, 5])),
+            .. MusicTagFixtures.AudioFrames]);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-2));
+        var library = await CreateLibraryAsync(MediaType.Music);
+        await ScanAsync(library);
+        int id;
+        await using (var db = new OptimisarrDbContext(_options))
+        {
+            id = (await db.MediaFiles.SingleAsync()).Id;
+            var service = new LibraryInventoryService(db, new LibraryScanner(), new AudioProbe("mp3"), new ImageMarkerService(), new MusicTagService());
+            var probed = await service.ProbeAsync(id, CancellationToken.None);
+
+            Assert.Equal("Trimming it without converting would lose or change some of its tags (POPM), so it is left alone.", probed!.TrimOnlyTagRefusal);
+        }
+
+        // The tags are edited: the old reason says nothing about the new file.
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-1));
+        await ScanAsync(library);
+        await using var read = new OptimisarrDbContext(_options);
+        Assert.Null((await read.MediaFiles.SingleAsync(file => file.Id == id)).TrimOnlyTagRefusal);
+    }
+
+    [Fact]
+    public async Task A_music_file_with_tags_a_trim_keeps_has_no_refusal()
+    {
+        var path = WriteMediaFile("Album/Plain.flac");
+        await File.WriteAllBytesAsync(path, MusicTagFixtures.Flac(MusicTagFixtures.FlacBlock(0, new byte[34]),
+            MusicTagFixtures.FlacBlock(4, MusicTagFixtures.VorbisComment("x", ("TITLE", "T")), last: true)));
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-1));
+        var library = await CreateLibraryAsync(MediaType.Music);
+        await ScanAsync(library);
+        await using var db = new OptimisarrDbContext(_options);
+        var service = new LibraryInventoryService(db, new LibraryScanner(), new AudioProbe("flac"), new ImageMarkerService(), new MusicTagService());
+
+        var probed = await service.ProbeAsync((await db.MediaFiles.SingleAsync()).Id, CancellationToken.None);
+
+        Assert.Null(probed!.TrimOnlyTagRefusal);
+    }
+
+    private sealed class BrokenTagReader : MusicTagService
+    {
+        public override Task<MusicTagRead> ReadAsync(string path, CancellationToken cancellationToken) =>
+            throw new InvalidOperationException("the tag reader failed");
+    }
+
+    [Fact]
+    public async Task A_tag_reader_failure_refuses_the_trim_but_still_probes_the_file()
+    {
+        // A file stuck at Discovered would be retried by every probe sweep ahead of the rest of the library.
+        WriteMediaFile("Album/Broken.mp3");
+        var library = await CreateLibraryAsync(MediaType.Music);
+        await ScanAsync(library);
+        await using var db = new OptimisarrDbContext(_options);
+        var service = new LibraryInventoryService(db, new LibraryScanner(), new AudioProbe("mp3"), new ImageMarkerService(), new BrokenTagReader());
+
+        var probed = await service.ProbeAsync((await db.MediaFiles.SingleAsync()).Id, CancellationToken.None);
+
+        Assert.Equal(MediaFileStatus.Probed, probed!.Status);
+        Assert.Equal("Its tags could not be read in full (reading them failed: the tag reader failed), so it is not trimmed without converting it.", probed.TrimOnlyTagRefusal);
+    }
+
+    private async Task<Library> CreateLibraryAsync(MediaType mediaType = MediaType.Tv)
     {
         await using var db = new OptimisarrDbContext(_options);
-        var library = new Library { Name = "Test", Path = _root, MediaType = MediaType.Tv };
+        var library = new Library { Name = "Test", Path = _root, MediaType = mediaType };
         db.Libraries.Add(library);
         await db.SaveChangesAsync();
         return library;
@@ -330,6 +527,6 @@ public sealed class LibraryInventoryServiceTests : IDisposable
     public void Dispose()
     {
         _connection.Dispose();
-        Directory.Delete(_root, recursive: true);
+        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
     }
 }

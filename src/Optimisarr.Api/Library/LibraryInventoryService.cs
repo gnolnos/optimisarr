@@ -1,11 +1,49 @@
+using System.Collections.Concurrent;
 using Microsoft.EntityFrameworkCore;
 using Optimisarr.Core.Domain;
 using Optimisarr.Core.Library;
+using Optimisarr.Core.Queue;
 using Optimisarr.Data;
 
 namespace Optimisarr.Api.Library;
 
-public sealed record ScanSummary(int Discovered, int Added, int Updated, int Removed, int SkippedUnsettled);
+public sealed record ScanSummary(int Discovered, int Added, int Updated, int Removed, int SkippedUnsettled)
+{
+    public IReadOnlyList<string> UnavailableFolders { get; init; } = [];
+}
+
+/// <summary>
+/// One writer at a time per library's inventory. A scan reads the library's rows, then adds what is new;
+/// a webhook adding the same new file in between would make the scan's save fail on the unique path.
+/// </summary>
+public sealed class LibraryInventoryLocks
+{
+    private readonly ConcurrentDictionary<int, SemaphoreSlim> _locks = new();
+
+    public async Task<IDisposable> AcquireAsync(int libraryId, CancellationToken cancellationToken)
+    {
+        var gate = _locks.GetOrAdd(libraryId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(cancellationToken);
+        return new Release(gate);
+    }
+
+    /// <summary>Null when the library stayed busy for all of <paramref name="wait"/>.</summary>
+    public async Task<IDisposable?> TryAcquireAsync(int libraryId, TimeSpan wait, CancellationToken cancellationToken)
+    {
+        var gate = _locks.GetOrAdd(libraryId, _ => new SemaphoreSlim(1, 1));
+        return await gate.WaitAsync(wait, cancellationToken) ? new Release(gate) : null;
+    }
+
+    private sealed class Release(SemaphoreSlim gate) : IDisposable
+    {
+        private int _released;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0) gate.Release();
+        }
+    }
+}
 
 /// <summary>
 /// Orchestrates filesystem discovery and ffprobe inspection with the database.
@@ -16,8 +54,12 @@ public sealed class LibraryInventoryService(
     OptimisarrDbContext db,
     LibraryScanner scanner,
     IMediaProbeService probe,
-    ImageMarkerService imageMarker)
+    ImageMarkerService imageMarker,
+    MusicTagService? musicTags = null,
+    LibraryInventoryLocks? locks = null)
 {
+    private readonly LibraryInventoryLocks _locks = locks ?? new LibraryInventoryLocks();
+
     /// <summary>Scans every enabled library and returns the combined summary.</summary>
     public async Task<ScanSummary> ScanEnabledAsync(CancellationToken cancellationToken)
     {
@@ -26,6 +68,7 @@ public sealed class LibraryInventoryService(
             .ToListAsync(cancellationToken);
 
         var total = new ScanSummary(0, 0, 0, 0, 0);
+        var unavailableFolders = new List<string>();
         foreach (var library in libraries)
         {
             var summary = await ScanAsync(library, cancellationToken);
@@ -35,17 +78,30 @@ public sealed class LibraryInventoryService(
                 total.Updated + summary.Updated,
                 total.Removed + summary.Removed,
                 total.SkippedUnsettled + summary.SkippedUnsettled);
+            unavailableFolders.AddRange(summary.UnavailableFolders);
         }
 
-        return total;
+        return total with { UnavailableFolders = unavailableFolders };
     }
 
     public async Task<ScanSummary> ScanAsync(Data.Library library, CancellationToken cancellationToken)
     {
+        using var held = await _locks.AcquireAsync(library.Id, cancellationToken);
+        if (!CanList(library.Path)) return UnavailableRoot(library.Path);
+
         // Discover the file types this library's media type actually holds (audio for Music,
         // images for Photo, video for Film/TV, all for Other), not just video.
         var options = new LibraryScanOptions { Extensions = LibraryScanner.ExtensionsFor(library.MediaType) };
-        var result = scanner.Scan(library.Path, options, DateTimeOffset.UtcNow);
+        LibraryScanResult result;
+        try
+        {
+            result = scanner.Scan(library.Path, options, DateTimeOffset.UtcNow);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            if (CanList(library.Path)) throw;
+            return UnavailableRoot(library.Path);
+        }
 
         var existingByPath = await db.MediaFiles
             .Where(file => file.LibraryId == library.Id)
@@ -59,77 +115,141 @@ public sealed class LibraryInventoryService(
         {
             if (!existingByPath.TryGetValue(scanned.AbsolutePath, out var file))
             {
-                db.MediaFiles.Add(new MediaFile
-                {
-                    LibraryId = library.Id,
-                    Path = scanned.AbsolutePath,
-                    RelativePath = scanned.RelativePath,
-                    SizeBytes = scanned.SizeBytes,
-                    ModifiedAt = scanned.ModifiedAt,
-                    HardLinkCount = scanned.HardLinkCount,
-                    DiscoveredAt = now,
-                    UpdatedAt = now,
-                    Status = MediaFileStatus.Discovered
-                });
+                db.MediaFiles.Add(NewMediaFile(library, scanned, now));
                 added++;
-                continue;
             }
-
-            // A file whose size or modified time changed must be re-probed, so
-            // clear any stale probe results and reset it to Discovered.
-            var contentChanged = file.SizeBytes != scanned.SizeBytes || file.ModifiedAt != scanned.ModifiedAt;
-            if (contentChanged)
+            else if (ApplyScan(file, scanned, now))
             {
-                file.SizeBytes = scanned.SizeBytes;
-                file.ModifiedAt = scanned.ModifiedAt;
-                file.Status = MediaFileStatus.Discovered;
-                file.MediaKind = MediaKind.Unknown;
-                file.Container = null;
-                file.DurationSeconds = null;
-                file.VideoCodec = null;
-                file.VideoProfile = null;
-                file.FieldOrder = null;
-                file.IsVariableFrameRate = null;
-                file.AttachedPictureCount = 0;
-                file.Width = null;
-                file.Height = null;
-                file.AudioCodecs = null;
-                file.AudioLanguages = null;
-                file.AudioTrackCount = null;
-                file.MaxAudioChannels = 0;
-                file.AudioBitrateKbps = null;
-                file.SubtitleTrackCount = null;
-                file.SubtitleLanguages = null;
-                file.IsHdr = false;
-                file.IsDolbyVision = false;
-                file.OptimisedMarker = null;
-                file.ProbedAt = null;
-                file.ProbeError = null;
-            }
-
-            // The link count moves independently of the content: a download client can add or drop
-            // a link without changing a byte or the modified time. Refresh it on every scan, but
-            // only count a row as updated when the value actually differs, so a repeat scan of an
-            // unchanged library still writes nothing.
-            var linkCountChanged = file.HardLinkCount != scanned.HardLinkCount;
-            if (linkCountChanged)
-            {
-                file.HardLinkCount = scanned.HardLinkCount;
-            }
-
-            if (contentChanged || linkCountChanged || file.RelativePath != scanned.RelativePath)
-            {
-                file.RelativePath = scanned.RelativePath;
-                file.UpdatedAt = now;
                 updated++;
             }
         }
 
-        var removed = await PruneVanishedFilesAsync(existingByPath, result.Files, library.Path, cancellationToken);
+        var unavailableFolders = new HashSet<string>(StringComparer.Ordinal);
+        var removed = 0;
+        if (CanList(library.Path))
+            removed = await PruneVanishedFilesAsync(existingByPath, result.Files, library.Path, unavailableFolders, cancellationToken);
+        else
+            unavailableFolders.Add(library.Path);
 
         await db.SaveChangesAsync(cancellationToken);
 
-        return new ScanSummary(result.Files.Count, added, updated, removed, result.SkippedUnsettled);
+        return new ScanSummary(result.Files.Count, added, updated, removed, result.SkippedUnsettled)
+        {
+            UnavailableFolders = [.. unavailableFolders.Order(StringComparer.Ordinal)]
+        };
+    }
+
+    private static bool CanList(string path) =>
+        LibraryPathSafety.IsSafeDirectory(path) && MissingSource.InspectLibraryRoot(path) == LibraryRootState.Listed;
+
+    private static ScanSummary UnavailableRoot(string path) =>
+        new(0, 0, 0, 0, 0) { UnavailableFolders = [path] };
+
+    /// <summary>
+    /// Records one settled file exactly as a scan of <paramref name="library"/> would, so a file a manager
+    /// reported lands in the inventory in the same state the next scan would have left it. Unchanged
+    /// files write nothing. The caller has already chosen the library that holds the file's row, if any.
+    /// Waits at most <paramref name="lockWait"/> for a scan of the library to finish, and returns null
+    /// instead of waiting out a long scan.
+    /// </summary>
+    public async Task<MediaFile?> TryRecordScannedFileAsync(
+        Data.Library library, ScannedFile scanned, TimeSpan lockWait, CancellationToken cancellationToken)
+    {
+        using var held = await _locks.TryAcquireAsync(library.Id, lockWait, cancellationToken);
+        if (held is null)
+        {
+            return null;
+        }
+
+        var now = DateTimeOffset.UtcNow;
+        var file = await db.MediaFiles.FirstOrDefaultAsync(f => f.Path == scanned.AbsolutePath, cancellationToken);
+        if (file is null)
+        {
+            file = NewMediaFile(library, scanned, now);
+            db.MediaFiles.Add(file);
+        }
+        else if (file.LibraryId != library.Id)
+        {
+            throw new InvalidOperationException("The file's inventory row belongs to another library.");
+        }
+        else
+        {
+            ApplyScan(file, scanned, now);
+        }
+
+        await db.SaveChangesAsync(cancellationToken);
+        return file;
+    }
+
+    private static MediaFile NewMediaFile(Data.Library library, ScannedFile scanned, DateTimeOffset now) => new()
+    {
+        LibraryId = library.Id,
+        Path = scanned.AbsolutePath,
+        RelativePath = scanned.RelativePath,
+        SizeBytes = scanned.SizeBytes,
+        ModifiedAt = scanned.ModifiedAt,
+        HardLinkCount = scanned.HardLinkCount,
+        DiscoveredAt = now,
+        UpdatedAt = now,
+        Status = MediaFileStatus.Discovered
+    };
+
+    /// <summary>Brings an existing row up to date with what a scan saw; true when anything changed.</summary>
+    private static bool ApplyScan(MediaFile file, ScannedFile scanned, DateTimeOffset now)
+    {
+        // A file whose size or modified time changed must be re-probed, so
+        // clear any stale probe results and reset it to Discovered.
+        var contentChanged = file.SizeBytes != scanned.SizeBytes || file.ModifiedAt != scanned.ModifiedAt;
+        if (contentChanged)
+        {
+            file.SizeBytes = scanned.SizeBytes;
+            file.ModifiedAt = scanned.ModifiedAt;
+            file.Status = MediaFileStatus.Discovered;
+            file.MediaKind = MediaKind.Unknown;
+            file.Container = null;
+            file.DurationSeconds = null;
+            file.VideoCodec = null;
+            file.VideoProfile = null;
+            file.FieldOrder = null;
+            file.IsVariableFrameRate = null;
+            file.AttachedPictureCount = 0;
+            file.TrimOnlyTagRefusal = null;
+            file.Width = null;
+            file.Height = null;
+            file.AudioCodecs = null;
+            file.AudioLanguages = null;
+            file.AudioTrackCount = null;
+            file.MaxAudioChannels = 0;
+            file.AudioBitrateKbps = null;
+            file.SubtitleTrackCount = null;
+            file.SubtitleLanguages = null;
+            file.AudioTrackBytes = null;
+            file.SubtitleTrackBytes = null;
+            file.IsHdr = false;
+            file.IsDolbyVision = false;
+            file.OptimisedMarker = null;
+            file.ProbedAt = null;
+            file.ProbeError = null;
+        }
+
+        // The link count moves independently of the content: a download client can add or drop
+        // a link without changing a byte or the modified time. Refresh it on every scan, but
+        // only count a row as updated when the value actually differs, so a repeat scan of an
+        // unchanged library still writes nothing.
+        var linkCountChanged = file.HardLinkCount != scanned.HardLinkCount;
+        if (linkCountChanged)
+        {
+            file.HardLinkCount = scanned.HardLinkCount;
+        }
+
+        if (contentChanged || linkCountChanged || file.RelativePath != scanned.RelativePath)
+        {
+            file.RelativePath = scanned.RelativePath;
+            file.UpdatedAt = now;
+            return true;
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -145,13 +265,13 @@ public sealed class LibraryInventoryService(
         IReadOnlyDictionary<string, MediaFile> existingByPath,
         IReadOnlyList<ScannedFile> scannedFiles,
         string libraryRoot,
+        HashSet<string> unavailableFolders,
         CancellationToken cancellationToken)
     {
         var scannedPaths = scannedFiles.Select(file => file.AbsolutePath).ToHashSet(StringComparer.Ordinal);
 
         var candidates = existingByPath.Values
-            .Where(file => !scannedPaths.Contains(file.Path)
-                && LibraryPathSafety.IsSafeToPruneMissingFile(file.Path, libraryRoot))
+            .Where(file => !scannedPaths.Contains(file.Path) && !File.Exists(file.Path))
             .ToList();
         if (candidates.Count == 0)
         {
@@ -164,7 +284,23 @@ public sealed class LibraryInventoryService(
             .Distinct()
             .ToHashSetAsync(cancellationToken);
 
-        var prunable = candidates.Where(file => !protectedIds.Contains(file.Id)).ToList();
+        // The share can disappear while the database is returning the history.
+        if (!CanList(libraryRoot))
+        {
+            unavailableFolders.Add(libraryRoot);
+            return 0;
+        }
+
+        var prunable = new List<MediaFile>();
+        foreach (var file in candidates)
+        {
+            if (!LibraryPathSafety.IsSafeToPruneMissingFile(file.Path, libraryRoot))
+                continue;
+            if (MissingSource.FindUnavailableParent(file.Path, libraryRoot) is { } unavailable)
+                unavailableFolders.Add(unavailable);
+            else if (!protectedIds.Contains(file.Id))
+                prunable.Add(file);
+        }
         if (prunable.Count == 0)
         {
             return 0;
@@ -261,10 +397,16 @@ public sealed class LibraryInventoryService(
             file.SubtitleLanguages = result.SubtitleLanguages.Count > 0
                 ? string.Join(", ", result.SubtitleLanguages.Select(language => language ?? "und"))
                 : null;
+            file.AudioTrackBytes = TrackSizes.Format(result.AudioTrackBytes);
+            file.SubtitleTrackBytes = TrackSizes.Format(result.SubtitleTrackBytes);
             file.IsHdr = result.IsHdr;
             file.IsDolbyVision = result.IsDolbyVision;
             // Images carry their marker in EXIF/XMP (ffprobe doesn't surface it), so read it back
             // with exiftool when the container probe found none.
+            // Read now so Candidates can say why a file is not trimmed before any job is queued.
+            file.TrimOnlyTagRefusal = result.MediaKind == MediaKind.Audio && musicTags is not null && AudioTrimOnly.ReadsTags(file.Path)
+                ? TrimOnlyTags.Refusal(await ReadTagsAsync(musicTags, file.Path, cancellationToken))
+                : null;
             file.OptimisedMarker = result.OptimisedMarker
                 ?? (result.MediaKind == MediaKind.Image
                     ? await imageMarker.ReadAsync(file.Path, cancellationToken)
@@ -279,5 +421,19 @@ public sealed class LibraryInventoryService(
 
         await db.SaveChangesAsync(cancellationToken);
         return file;
+    }
+
+    // A failed tag read refuses the trim, never the probe: a file left at Discovered would be picked
+    // again by every probe sweep, ahead of the rest of the library.
+    private static async Task<MusicTagRead> ReadTagsAsync(MusicTagService musicTags, string path, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await musicTags.ReadAsync(path, cancellationToken);
+        }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            return MusicTagRead.Unreadable($"reading them failed: {error.Message}");
+        }
     }
 }
