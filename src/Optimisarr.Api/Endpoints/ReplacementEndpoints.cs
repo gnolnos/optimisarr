@@ -69,7 +69,7 @@ internal static class ReplacementEndpoints
                 .Where(r => r.Id == id)
                 .Select(r => r.QuarantinePath)
                 .FirstOrDefaultAsync(cancellationToken);
-            return FileServing.ServeFile(path);
+            return FileServing.ServeComparisonFile(path);
         })
         .WithName("GetReplacementOriginalContent");
 
@@ -82,7 +82,7 @@ internal static class ReplacementEndpoints
                 .Where(r => r.Id == id)
                 .Select(r => r.FinalPath)
                 .FirstOrDefaultAsync(cancellationToken);
-            return FileServing.ServeFile(path);
+            return FileServing.ServeComparisonFile(path);
         })
         .WithName("GetReplacementReplacementContent");
 

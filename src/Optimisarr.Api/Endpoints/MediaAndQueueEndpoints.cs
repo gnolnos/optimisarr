@@ -313,7 +313,7 @@ internal static class MediaAndQueueEndpoints
                 .Where(file => file.Id == id)
                 .Select(file => new { file.Path, LibraryRoot = file.Library == null ? null : file.Library.Path })
                 .FirstOrDefaultAsync(cancellationToken);
-            return source is null ? Results.NotFound() : FileServing.ServeLibraryFile(source.Path, source.LibraryRoot);
+            return source is null ? Results.NotFound() : FileServing.ServeComparisonFile(source.Path, source.LibraryRoot);
         })
         .WithName("GetMediaContent");
 
@@ -327,7 +327,7 @@ internal static class MediaAndQueueEndpoints
                 .Where(job => job.Id == jobId && job.Type == JobType.Preview)
                 .Select(job => job.WorkOutputPath)
                 .FirstOrDefaultAsync(cancellationToken);
-            return FileServing.ServeFile(path);
+            return FileServing.ServeComparisonFile(path);
         })
         .WithName("GetPreviewContent");
 
@@ -348,13 +348,13 @@ internal static class MediaAndQueueEndpoints
                     job, media.MediaKind, media.Library?.MoveOnComplete == true, dryRun: false).Eligible,
                 _ => false
             };
-            return FileServing.ServeFile(comparable ? job!.WorkOutputPath : null);
+            return FileServing.ServeComparisonFile(comparable ? job!.WorkOutputPath : null);
         })
         .WithName("GetJobOutputContent");
 
         app.MapGet("/api/preview/{jobId:int}/reference", async (
             int jobId, PreviewService preview, CancellationToken cancellationToken) =>
-            FileServing.ServeFile(await preview.ReferencePathAsync(jobId, cancellationToken)))
+            FileServing.ServeComparisonFile(await preview.ReferencePathAsync(jobId, cancellationToken)))
         .WithName("GetPreviewReference");
 
         // The queue feed and the diagnostics list. All query params are optional: status, libraryId, and
