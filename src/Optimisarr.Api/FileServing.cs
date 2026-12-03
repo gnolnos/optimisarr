@@ -146,7 +146,9 @@ internal static class FileServing
         psi.ArgumentList.Add("-nostdin");
         psi.ArgumentList.Add("-i"); psi.ArgumentList.Add(path);
         psi.ArgumentList.Add("-map"); psi.ArgumentList.Add("0:v:0");
-        if (plan.IncludeAudio) { psi.ArgumentList.Add("-map"); psi.ArgumentList.Add($"0:{plan.AudioStreamIndex}:0?"); }
+        // First audio track, optional. (Always first-audio — Maps a single audio stream by stream-type
+        // so we never emit a bogus `0:<index>:0?` stream-specifier, which ffmpeg would reject.)
+        if (plan.IncludeAudio) { psi.ArgumentList.Add("-map"); psi.ArgumentList.Add("0:a:0?"); }
         psi.ArgumentList.Add("-c"); psi.ArgumentList.Add("copy");
         psi.ArgumentList.Add("-f"); psi.ArgumentList.Add("mp4");
         psi.ArgumentList.Add("-movflags"); psi.ArgumentList.Add("frag_keyframe+empty_moov+default_base_moof");
