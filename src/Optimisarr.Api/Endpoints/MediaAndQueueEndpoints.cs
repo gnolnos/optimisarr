@@ -360,7 +360,9 @@ internal static class MediaAndQueueEndpoints
         // The queue feed and the diagnostics list. All query params are optional: status, libraryId, and
         // category (a FailureCategory) narrow the set; since/until (ISO-8601) bound a job's finished/enqueued
         // time; page/pageSize page the result. The body stays a JobDto array (so existing callers are
-        // unaffected); the pre-paging total is returned in the X-Total-Count header.
+        // unaffected); the pre-paging total is returned in the X-Total-Count header. Waiting,
+        // finished and cancelled jobs come without their large text fields unless full=true; a row's
+        // details read them from GET /api/jobs/{id}.
         app.MapGet("/api/jobs", async (
             string? status,
             bool? live,
@@ -370,6 +372,7 @@ internal static class MediaAndQueueEndpoints
             DateTimeOffset? until,
             int? page,
             int? pageSize,
+            bool? full,
             HttpResponse response,
             OptimisarrDbContext db,
             SettingsStore settingsStore,
@@ -414,7 +417,8 @@ internal static class MediaAndQueueEndpoints
                 Since = since,
                 Until = until,
                 Page = page ?? 1,
-                PageSize = pageSize ?? 0
+                PageSize = pageSize ?? 0,
+                Light = full != true
             }, cancellationToken, availability);
 
             response.Headers["X-Total-Count"] = result.Total.ToString();
@@ -427,10 +431,7 @@ internal static class MediaAndQueueEndpoints
         .WithName("ListJobs")
         .Produces<IReadOnlyList<JobDto>>();
 
-        // One job, shaped exactly like an element of the feed above, for a client that holds a job
-        // id and should not have to read the whole queue to refresh it. The same builder runs, so
-        // the two can never drift apart. 404 when there is no such job (a preview is not a queue
-        // job, and the feed does not list one either).
+        // One job with every field, for the details the queue opens on a row.
         app.MapGet("/api/jobs/{id:int}", async (
             int id,
             OptimisarrDbContext db,
@@ -444,17 +445,13 @@ internal static class MediaAndQueueEndpoints
             var availability = await WorkerAvailability.ResolveAsync(
                 db, queueSettings.RemoteWorkersEnabled, remoteWorkers, DateTimeOffset.UtcNow, cancellationToken);
             var result = await JobQueries.QueryAsync(db, new JobQuery { Id = id }, cancellationToken, availability);
-            if (result.Items.Count == 0)
-            {
-                return ApiErrors.NotFound("job.notFound", $"No job with id {id}.", new { id });
-            }
-
-            var job = result.Items[0];
-            return Results.Ok(job with
-            {
-                Finalizing = replacementCoordinator.IsActive(job.Id),
-                WaitingForResources = job.Status == nameof(JobStatus.Queued) && dispatcher.IsLocallyHeldForCapacity(job.Id, job.ExecutionAttempt)
-            });
+            return result.Items.FirstOrDefault() is { } job
+                ? Results.Ok(job with
+                {
+                    Finalizing = replacementCoordinator.IsActive(job.Id),
+                    WaitingForResources = job.Status == nameof(JobStatus.Queued) && dispatcher.IsLocallyHeldForCapacity(job.Id, job.ExecutionAttempt)
+                })
+                : ApiErrors.NotFound("job.notFound", $"No job with id {id}.", new { id });
         })
         .WithName("GetJob")
         .Produces<JobDto>()

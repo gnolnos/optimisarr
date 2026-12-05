@@ -7275,6 +7275,15 @@
       },
       "TimestampCheckResult": {
         "properties": {
+          "firstPresentationSeconds": {
+            "format": "double",
+            "pattern": "^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$",
+            "type": [
+              "null",
+              "number",
+              "string"
+            ]
+          },
           "firstRegressionDetail": {
             "type": [
               "null",
@@ -9307,6 +9316,13 @@
                 "integer",
                 "string"
               ]
+            }
+          },
+          {
+            "in": "query",
+            "name": "full",
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
